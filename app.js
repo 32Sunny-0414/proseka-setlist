@@ -123,6 +123,7 @@ const GRID_GROUPS = {
   cover_debut: ["カバー・新規", 1],
   cover_revival: ["カバー・復刻", 1],
   world_link: ["WL曲", 0],
+  mixed_cover: ["混合カバー専用列", 0],
   other: ["その他", 0]
 };
 const GRID_UNITS = {ln:"Leo/need", mmj:"モモジャン", vbs:"ビビバス",
@@ -131,6 +132,13 @@ const unitKeys = Object.keys(UNITS);
 const groupKeys = Object.keys(GRID_GROUPS); // 旧保存ファイルの検証には other を残す
 const visibleGroups = groupKeys.filter(c => c !== "other");
 let activeSlot = null;
+const SPECIAL_SIZE = 5;
+function isSpecial(c) { return c === "world_link" || c === "mixed_cover"; }
+function actualCategory(c) { return c === "mixed_cover" ? "cover_debut" : c; }
+function specialSlots(grid,c) { return c === "world_link" ? sharedWL(grid) : grid.other[c]; }
+function padSpecial(grid,c) {
+  while(grid.other[c].length % SPECIAL_SIZE) changeWidth(grid,c,1);
+}
 function freshGrid() {
   return Object.fromEntries(unitKeys.map(u => [u,
     Object.fromEntries(groupKeys.map(c => [c, Array(GRID_GROUPS[c][1]).fill(null)]))
@@ -175,16 +183,18 @@ function pickSlots(grid,u,c) {
   return c==="world_link" ? sharedWL(grid) : grid[u][c];
 }
 function placeFirstFree(grid, song) {
-  const {unit:u, category:c, id} = song;
+  const {unit:u, id} = song;
+  const c = song.category === "cover_debut" && u === "other" && grid.other.mixed_cover.length
+    ? "mixed_cover" : song.category;
   if(c==="world_link") {
     openWL(grid);
     let i=sharedWL(grid).indexOf(null);
-    if(i<0) {i=grid.other.world_link.length;changeWidth(grid,c,1);}
+    if(i<0) {i=grid.other.world_link.length;for(let n=0;n<SPECIAL_SIZE;n++)changeWidth(grid,c,1);}
     grid[u][c][i]=id;
     return {u:"shared",c,i};
   }
   const slots = grid[u][c];
-  if (!slots.includes(null)) changeWidth(grid, c, 1);
+  if (!slots.includes(null)) for(let n=0;n<(isSpecial(c)?SPECIAL_SIZE:1);n++) changeWidth(grid, c, 1);
   const i = slots.indexOf(null);
   slots[i] = id;
   return {u,c,i};
@@ -193,9 +203,12 @@ function readSelectionGrid(data, selected, catalog) {
   if (data.schemaVersion < 4) {
     const grid = freshGrid();
     for (const id of selected) placeFirstFree(grid, catalog.get(id));
+    for(const c of ["world_link","mixed_cover"]) padSpecial(grid,c);
     return grid;
   }
-  const grid = data.selectionGrid;
+  const grid = JSON.parse(JSON.stringify(data.selectionGrid));
+  if(data.schemaVersion < 6) for(const u of unitKeys) grid[u].mixed_cover=[];
+
   const seen = new Set();
   for (const u of unitKeys) for (const c of groupKeys) {
     const row = grid?.[u]?.[c];
@@ -204,13 +217,15 @@ function readSelectionGrid(data, selected, catalog) {
     for (const id of row) {
       if (id === null) continue;
       const song = catalog.get(id);
-      if (!selected.has(id) || seen.has(id) || song?.unit !== u || song?.category !== c)
+      if (!selected.has(id) || seen.has(id) || song?.unit !== u || song?.category !== actualCategory(c) || (c==="mixed_cover" && u!=="other"))
         throw new Error("選曲表の曲・ユニット・区分を確認してください。");
       seen.add(id);
     }
   }
   if (seen.size !== selected.size) throw new Error("候補曲と選曲表が一致しません。");
-  return normalizeWL(grid);
+  normalizeWL(grid);
+  for(const c of ["world_link","mixed_cover"]) padSpecial(grid,c);
+  return grid;
 }
 
 // 列ごとの使用先。WLの縦枠は全て同じ1列に属する。
@@ -221,7 +236,7 @@ const INITIAL_SCOPES = {
 const pendingScopes = {};
 function scopeWidth(grid,c) {
   const n=grid[unitKeys[0]][c].length;
-  return c==="world_link" ? Number(n>0) : n;
+  return n;
 }
 function initialScopes(grid) {
   return Object.fromEntries(groupKeys.map(c=>[c,Array.from({length:scopeWidth(grid,c)},
@@ -234,7 +249,7 @@ function syncScopeWidths(added="both") {
     while(row.length<n) row.push(added);
   }
 }
-function scopeIndex(c,i) {return c==="world_link" ? 0 : i;}
+function scopeIndex(c,i) {return i;}
 function allows(scope,list) {return scope==="both" || scope===list;}
 function allowedIds(list,grid=state.selectionGrid,scopes=state.scopes) {
   const ids=new Set();
@@ -245,12 +260,18 @@ function allowedIds(list,grid=state.selectionGrid,scopes=state.scopes) {
 }
 function readScopes(data,grid,lists) {
   const legacy=data.schemaVersion<5;
-  const scopes=legacy ? initialScopes(grid) : data.columnScopes;
+  const scopes=legacy ? initialScopes(grid) : JSON.parse(JSON.stringify(data.columnScopes));
+  if(!legacy && data.schemaVersion < 6) {
+    scopes.world_link=Array(grid.other.world_link.length).fill(scopes.world_link?.[0] || "both");
+    scopes.mixed_cover=[];
+  }
   for(const c of groupKeys) {
     const row=scopes?.[c];
     if(!Array.isArray(row) || row.length!==scopeWidth(grid,c) ||
        !row.every(v=>typeof v==="string" && Object.hasOwn(SCOPE_NAMES,v)))
       throw new Error("選曲表の使用先が正しくありません。");
+    if(isSpecial(c) && row.some((v,i)=>v!==row[Math.floor(i/SPECIAL_SIZE)*SPECIAL_SIZE]))
+      throw new Error("専用列の使用先が一致しません。");
     for(const u of unitKeys) grid[u][c].forEach((id,i)=>{
       const col=scopeIndex(c,i);
       if(id && ["A","B"].some(n=>!allows(row[col],n) && lists[n].includes(id))) {
@@ -275,11 +296,13 @@ function scopeSelect(value,label,action) {
   el.value=value; el.onchange=()=>action(el.value,el); return el;
 }
 function columnSelect(c,i) {
-  const old=state.scopes[c][i];
+  const start=isSpecial(c)?i*SPECIAL_SIZE:i, end=isSpecial(c)?start+SPECIAL_SIZE:start+1;
+  const old=state.scopes[c][start];
   return scopeSelect(old,GRID_GROUPS[c][0]+" "+(i+1)+"列目の使用先",(v,el)=>{
-    const ids=c==="world_link"?sharedWL(state.selectionGrid):unitKeys.map(u=>state.selectionGrid[u][c][i]);
+    const ids=unitKeys.flatMap(u=>state.selectionGrid[u][c].slice(start,end));
     if(ids.some(id=>scopeConflict(id,v))) {el.value=old;return;}
-    state.scopes[c][i]=v;renderAll();
+    for(let j=start;j<end;j++) state.scopes[c][j]=v;
+    renderAll();
   });
 }
 
@@ -630,6 +653,7 @@ function renderSummary() {
 
 // 親区分は、初披露・復刻の両方を含む
 function matchesCategory(category, filter) {
+  category=actualCategory(category);
   if (!filter) return true;
   if (filter === "commissioned") {
     return ["commissioned_debut", "commissioned_revival"].includes(category);
@@ -676,7 +700,7 @@ function memberOf(id) {
   return name && Object.hasOwn(data.members || {}, name) ? name : "";
 }
 function slotKey(u,c,i) { return `pick-${u}-${c}-${i}`; }
-function slotLabel(u,c,i) { return c==="world_link" ? `WL曲（共通） ${i+1}枠目` : `${GRID_UNITS[u]}／${GRID_GROUPS[c][0]} ${i+1}枠目`; }
+function slotLabel(u,c,i) { return isSpecial(c) ? `${GRID_GROUPS[c][0]} ${Math.floor(i/SPECIAL_SIZE)+1}列目・${i%SPECIAL_SIZE+1}枠目` : `${GRID_UNITS[u]}／${GRID_GROUPS[c][0]} ${i+1}枠目`; }
 function chooseSlot(u,c,i,next) {
   if (next && !visibleGroups.includes(c)) return;
   const slots = pickSlots(state.selectionGrid,u,c);
@@ -684,7 +708,7 @@ function chooseSlot(u,c,i,next) {
   activeSlot = {u,c,i};
   if (prev === next) return;
   const song = songById.get(next);
-  if (next && (!song || (c !== "world_link" && song.unit !== u) || song.category !== c || state.selectedIds.has(next))) {
+  if (next && (!song || (c !== "world_link" && song.unit !== u) || song.category !== actualCategory(c) || state.selectedIds.has(next))) {
     renderSongs();
     return;
   }
@@ -823,8 +847,8 @@ function renderPickDetail() {
   }));
   panel.append(field);
   const actions=document.createElement("div"); actions.className="row-actions";
-  actions.append(makeButton(c==="world_link"?"↑ 上の枠と交換":"← 左の枠と交換",()=>shiftPick(-1),i===0),
-    makeButton(c==="world_link"?"↓ 下の枠と交換":"右の枠と交換 →",()=>shiftPick(1),i===slots.length-1),
+  actions.append(makeButton(isSpecial(c)?"↑ 上の枠と交換":"← 左の枠と交換",()=>shiftPick(-1),i===0),
+    makeButton(isSpecial(c)?"↓ 下の枠と交換":"右の枠と交換 →",()=>shiftPick(1),i===slots.length-1),
     makeButton("この枠を空欄にする",()=>chooseSlot(u,c,i,null)));
   panel.append(actions);
 }
@@ -836,17 +860,40 @@ function resizeGroup(c, delta) {
   if (!visibleGroups.includes(c)) return;
   const grid=state.selectionGrid, width=grid[unitKeys[0]][c].length;
   const msg=document.getElementById("pick-message");
-  if(c==="world_link") {
-    if(width) {
-      if(sharedWL(grid).some(Boolean)) {
-        msg.textContent="選択中のWL曲があります。専用列を外すには、先に各枠を空欄にしてください。"; return;
+  if(isSpecial(c)) {
+    if(delta>0) {
+      const firstMixed=c==="mixed_cover" && !width;
+      for(let n=0;n<SPECIAL_SIZE;n++)changeWidth(grid,c,1);
+      syncScopeWidths(pendingScopes[c]||"both");
+      if(firstMixed) {
+        const existing=grid.other.cover_debut.map((id,i)=>({id,scope:state.scopes.cover_debut[i],i})).filter(x=>x.id);
+        for(const entry of existing) {
+          let target=grid.other[c].findIndex((id,i)=>!id && state.scopes[c][i]===entry.scope);
+          if(target<0) {
+            target=grid.other[c].length;
+            for(let n=0;n<SPECIAL_SIZE;n++)changeWidth(grid,c,1);
+            syncScopeWidths(entry.scope);
+          }
+          grid.other[c][target]=entry.id;
+          grid.other.cover_debut[entry.i]=null;
+        }
+        // 末尾の空列を減らす（通常のカバー新規は最低1列残す）
+        while(grid.other.cover_debut.length>1 && unitKeys.every(u=>!grid[u].cover_debut.at(-1))) {
+          changeWidth(grid,"cover_debut",-1);state.scopes.cover_debut.pop();
+        }
+        activeSlot=null;
       }
-      for(const u of unitKeys) grid[u][c]=[];
-      if(activeSlot?.c===c) activeSlot=null;
-    } else openWL(grid);
-    syncScopeWidths(pendingScopes[c]||"both");
-    msg.textContent=width?"WL専用列を外しました。":"WL専用列を追加しました。";
-    renderSongs(); saveState(); return;
+    } else {
+      if(!width)return;
+      if(specialSlots(grid,c).slice(-SPECIAL_SIZE).some(Boolean)) {
+        msg.textContent="末尾の専用列に曲があります。空欄にしてから削除してください。";return;
+      }
+      for(let n=0;n<SPECIAL_SIZE;n++)changeWidth(grid,c,-1);
+      syncScopeWidths();
+      if(activeSlot?.c===c && activeSlot.i>=width-SPECIAL_SIZE)activeSlot=null;
+    }
+    msg.textContent=GRID_GROUPS[c][0]+"："+grid.other[c].length/SPECIAL_SIZE+"列";
+    renderAll();return;
   }
   if(delta<0) {
     if(!width) return;
@@ -867,18 +914,13 @@ function renderSongs(withDetail=true) {
   const controls=document.getElementById("pick-widths"); controls.replaceChildren();
   for(const c of visibleGroups) {
     const box=document.createElement("div"); box.className="pick-width";
-    const name=GRID_GROUPS[c][0], n=width(c);
+    const name=GRID_GROUPS[c][0], n=isSpecial(c)?width(c)/SPECIAL_SIZE:width(c);
     const nextScope=scopeSelect(pendingScopes[c]||"both",name+"の追加列の使用先",v=>pendingScopes[c]=v);
-    if(c==="world_link") {
-      if(!n) box.append(nextScope);
-      box.append(makeButton(n?"WL専用列を外す":"＋ WL専用列（5枠）",()=>resizeGroup(c,n?-1:1)));
-      controls.append(box);continue;
-    }
     const minus=makeButton("−",()=>resizeGroup(c,-1),!n), plus=makeButton("＋",()=>resizeGroup(c,1));
     minus.setAttribute("aria-label",name+"の列を減らす"); plus.setAttribute("aria-label",name+"の列を増やす");
     box.append(createTextElement("span","",name),minus,createTextElement("b","",n),nextScope,plus); controls.append(box);
   }
-  const groups=visibleGroups.filter(c=>width(c) && matchesCategory(c,filters.category));
+  const groups=visibleGroups.filter(c=>width(c) && matchesCategory(c,filters.category) && (c!=="mixed_cover" || !filters.unit || filters.unit==="other"));
   const units=unitKeys.filter(u=>!filters.unit || filters.unit===u);
   const table=document.createElement("table"); table.className="pick-table";
   const head=table.createTHead(), h1=head.insertRow(), h2=head.insertRow();
@@ -887,10 +929,14 @@ function renderSongs(withDetail=true) {
   }
   const corner=th(h1,"ユニット","col"); corner.rowSpan=2; corner.className="pick-unit";
   for(const c of groups) {
-    if(c==="world_link") {
-      const col=th(h1,"WL曲","col"); col.className="wl-col";
-      col.append(createTextElement("small","","ユニット横断"));
-      const wlHead=th(h2,"","col"); wlHead.className="wl-col"; wlHead.append(columnSelect(c,0));continue;
+    if(isSpecial(c)) {
+      const n=width(c)/SPECIAL_SIZE;
+      const col=th(h1,GRID_GROUPS[c][0],"colgroup");col.colSpan=n;col.className="wl-col";
+      col.append(createTextElement("small","",c==="mixed_cover"?"カバー・新規／混合・その他":"ユニット横断"));
+      for(let k=0;k<n;k++){
+        const header=th(h2,"","col");header.className="wl-col";header.append(columnSelect(c,k));
+      }
+      continue;
     }
     th(h1,GRID_GROUPS[c][0],"colgroup").colSpan=width(c);
     for(let i=0;i<width(c);i++) th(h2,"","col").append(columnSelect(c,i));
@@ -907,6 +953,11 @@ function renderSongs(withDetail=true) {
     const key=(song.category==="world_link"?"shared":song.unit)+":"+song.category;
     if(!pool.has(key)) pool.set(key,[]);
     pool.get(key).push(song);
+    if(song.category==="cover_debut" && song.unit==="other"){
+      const mixedKey="other:mixed_cover";
+      if(!pool.has(mixedKey))pool.set(mixedKey,[]);
+      pool.get(mixedKey).push(song);
+    }
   }
   function drawSlot(td,u,c,id,i) {
       bindPickDrop(td,{u,c,i});
@@ -958,35 +1009,37 @@ function renderSongs(withDetail=true) {
     const tr=body.insertRow(), heading=th(tr,GRID_UNITS[u],"row");
     heading.className="pick-unit"; heading.title=UNITS[u].name; heading.style.borderLeftColor=UNITS[u].color;
     for(const c of groups) {
-      if(c==="world_link") {
+      if(isSpecial(c)) {
         if(u!==units[0]) continue;
-        const td=tr.insertCell();td.rowSpan=units.length;td.className="wl-col";
-        const list=document.createElement("div");
-        list.className="wl-scroll-list"; list.tabIndex=0;
-        list.setAttribute("role","region");
-        list.setAttribute("aria-label","WL曲の選択枠");
-        td.append(list);
-        sharedWL(grid).forEach((id,i)=>{
-          if(filters.selectedOnly && !id) return;
-          const item=document.createElement("div");item.className="wl-slot";
-          item.append(createTextElement("small","wl-number",String(i+1)));
-          drawSlot(item,"shared",c,id,i);
-          const badges=item.querySelectorAll(".pick-member,.recording-badge");
-          if(badges.length) {
-            const meta=document.createElement("div"); meta.className="wl-badges";
-            meta.append(...badges); item.append(meta);
-          }
-          list.append(item);
-        });
-      } else grid[u][c].forEach((id,i)=>drawSlot(tr.insertCell(),u,c,id,i));
+        const values=specialSlots(grid,c);
+        for(let k=0;k<values.length/SPECIAL_SIZE;k++){
+          const td=tr.insertCell();td.rowSpan=units.length;td.className="wl-col";
+          const list=document.createElement("div");list.className="wl-scroll-list";list.tabIndex=0;
+          list.dataset.specialKey=c+":"+k;
+          list.setAttribute("role","region");list.setAttribute("aria-label",GRID_GROUPS[c][0]+" "+(k+1)+"列目");
+          td.append(list);
+          values.slice(k*SPECIAL_SIZE,(k+1)*SPECIAL_SIZE).forEach((id,offset)=>{
+            const i=k*SPECIAL_SIZE+offset;
+            if(filters.selectedOnly && !id)return;
+            const item=document.createElement("div");item.className="wl-slot";
+            item.append(createTextElement("small","wl-number",String(offset+1)));
+            drawSlot(item,c==="world_link"?"shared":"other",c,id,i);
+            list.append(item);
+          });
+        }
+      } else grid[u][c].forEach((id,i)=>{
+        const td=tr.insertCell();
+        if(u==="other" && c==="cover_debut" && width("mixed_cover")){
+          td.textContent="専用列で選択";td.className="mixed-cover-placeholder";
+        } else drawSlot(td,u,c,id,i);
+      });
     }
   }
   const host=document.getElementById("pick-scroll"), left=host.scrollLeft;
-  const top=host.querySelector(".wl-scroll-list")?.scrollTop || 0;
+  const tops=new Map([...host.querySelectorAll(".wl-scroll-list")].map(el=>[el.dataset.specialKey,el.scrollTop]));
   host.replaceChildren(groups.length?table:createTextElement("p","helper","表示する列がありません。「列数を変更」から追加してください。"));
   host.scrollLeft=left;
-  const wlList=host.querySelector(".wl-scroll-list");
-  if(wlList) wlList.scrollTop=top;
+  host.querySelectorAll(".wl-scroll-list").forEach(el=>el.scrollTop=tops.get(el.dataset.specialKey)||0);
   document.getElementById("song-count").textContent=`候補 ${state.selectedIds.size}曲`;
   const legacy=document.getElementById("legacy-picks");
   legacy.replaceChildren();
@@ -1158,7 +1211,7 @@ const STORAGE_KEY =
   location.pathname.replace(/index\.html$/, "");
 
 const SAVE_FORMAT = "proseka-setlist";
-const SAVE_VERSION = 5;
+const SAVE_VERSION = 6;
 
 // 復元処理が終わるまで、自動保存を停止する
 let autoSaveEnabled = false;
@@ -1231,7 +1284,7 @@ function validateSaveData(data) {
     fail("このアプリの保存ファイルではありません。");
   }
 
-  if (![1, 2, 3, 4, 5].includes(data.schemaVersion)) {
+  if (![1, 2, 3, 4, 5, 6].includes(data.schemaVersion)) {
     fail("このバージョンでは読み込めない保存ファイルです。");
   }
 
@@ -1664,7 +1717,7 @@ function initializeCustomSongForm() {
 
   appendOption(categorySelect, "", "選択してください");
 
-  for (const id of visibleGroups) {
+  for (const id of visibleGroups.filter(c=>c!=="mixed_cover")) {
     appendOption(categorySelect, id, CATEGORIES[id]);
   }
 
@@ -1693,7 +1746,7 @@ function initializeCustomSongForm() {
     const title = titleInput.value.trim();
     const unit = unitSelect.value;
     const category = categorySelect.value;
-    if (!visibleGroups.includes(category)) { status.textContent="区分を選んでください。"; return; }
+    if (!visibleGroups.includes(category) || category==="mixed_cover") { status.textContent="区分を選んでください。"; return; }
 
     if (!title) {
       status.textContent = "曲名を入力してください。";
