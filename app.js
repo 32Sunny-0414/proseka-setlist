@@ -714,13 +714,13 @@ function chooseSlot(u,c,i,next) {
   }
   if (prev) {
     const usages = findUsages(prev);
-    if (usages.length && !confirm(`「${songById.get(prev).title}」は${usages.join("、")}で使用中です。候補から外し、そのセトリ枠を空欄にしますか？`)) {
+    if (!next && usages.length && !confirm(`「${songById.get(prev).title}」は${usages.join("、")}で使用中です。候補から外し、そのセトリ枠を空欄にしますか？`)) {
       renderSongs(); return;
     }
     state.selectedIds.delete(prev);
     state.newRecordingIds.delete(prev);
     for (const name of ["A","B"]) {
-      state.setlists[name] = state.setlists[name].map(id => id === prev ? null : id);
+      state.setlists[name] = state.setlists[name].map(id => id === prev ? next : id);
     }
   }
   if(c==="world_link") {
